@@ -32,6 +32,14 @@ static void tests(void)
         0,0xff,0x51,3,0,0,1, 2,0xc0,1, END,
         TRACK(7), 1,0xc1,2, END
     };
+    /* At maximum tempo value, 255 ticks fit the narrow path, but
+       256 plus the carried remainder can overflow a uint32_t. */
+    uint8_t wide[] = {
+        HEADER(0,1,1,224), TRACK(28),
+        0,0xff,0x51,3,0xff,0xff,0xff,
+        0x81,0x7e,0xc0,1, 0x82,0,0xc0,2,
+        0xff,0xff,0xff,0x7f,0xc0,3, 1,0xc0,4, END
+    };
     uint8_t bad[] = { HEADER(0,1,0,1), TRACK(5), 128,128,128,128,0 };
     smf_event *e;
     smf_info info;
@@ -76,6 +84,13 @@ static void tests(void)
     assert(!smf_parse(ties,sizeof ties,&e,&n,&info));
     assert(n == 2 && !e[0].time_us && !e[1].time_us);
     assert(e[0].data[0] == 0xc0 && e[1].data[0] == 0xc1);
+    smf_free(e);
+    assert(!smf_parse(wide,sizeof wide,&e,&n,&info));
+    assert(n == 4);
+    assert(e[0].time_us == 254ULL * 0xffffff / 480);
+    assert(e[1].time_us == 510ULL * 0xffffff / 480);
+    assert(e[2].time_us == (510ULL + 0xfffffff) * 0xffffff / 480);
+    assert(info.duration_us == (511ULL + 0xfffffff) * 0xffffff / 480);
     smf_free(e);
     assert(smf_parse(bad,sizeof bad,&e,&n,&info) == SMF_ERR_VLQ);
     bad[22] = 0;

@@ -164,7 +164,8 @@ static int convert_times(sequence *s, smf_info *info)
 {
     unsigned div = info->division;
     uint32_t numerator = 500000, denominator = div;
-    uint64_t tick = 0, us = 0, remainder = 0;
+    uint64_t tick = 0, us = 0;
+    uint32_t remainder = 0, limit;
     size_t i;
     int reorder = 0;
 
@@ -177,21 +178,41 @@ static int convert_times(sequence *s, smf_info *info)
         numerator = fps == 29 ? 1001000000UL : 1000000UL;
         denominator = (fps == 29 ? 30000UL : fps) * (div & 255);
     }
-    qsort(s->items, s->used, sizeof(item), compare);
+    /* Each track is already ordered by (tick, input order). */
+    if (info->ntracks > 1)
+        qsort(s->items, s->used, sizeof(item), compare);
+
+    /* Reserve room for the largest possible carried fraction. */
+    limit = (UINT32_MAX - (denominator - 1)) / numerator;
     for (i = 0; i < s->used; ++i) {
         item *e = &s->items[i];
-        uint64_t scaled = (e->time - tick) * numerator + remainder;
-        uint64_t step = scaled / denominator;
-        remainder = scaled % denominator;
-        if (step > UINT64_MAX - us)
-            return SMF_ERR_OVERFLOW;
-        us += step;
-        tick = e->time;
+        if (e->time != tick) {
+            /* Meta events are retained, so no gap exceeds a single VLQ. */
+            uint32_t delta = (uint32_t)(e->time - tick);
+            uint64_t step;
+            if (delta <= limit) {
+                uint32_t scaled = delta * numerator + remainder;
+                step = scaled / denominator;
+                remainder = scaled % denominator;
+            } else {
+                uint64_t scaled = (uint64_t)delta * numerator + remainder;
+                step = scaled / denominator;
+                remainder = scaled % denominator;
+            }
+            if (step > UINT64_MAX - us)
+                return SMF_ERR_OVERFLOW;
+            us += step;
+            tick = e->time;
+            /* Equal ticks are already ordered. Only a new tick can
+               introduce an inversion within one microsecond. */
+            if (i && !step && e->order < s->items[i - 1].order)
+                reorder = 1;
+        }
         e->time = us;
-        if (i && !step && e->order < s->items[i - 1].order)
-            reorder = 1;
-        if (!(div & 0x8000) && e->meta == 0x51)
+        if (!(div & 0x8000) && e->meta == 0x51) {
             numerator = ((uint32_t)e->payload[0] << 16) | be16(e->payload + 1);
+            limit = (UINT32_MAX - (denominator - 1)) / numerator;
+        }
     }
     info->duration_us = us;
     /* Distinct ticks can round down to the same microsecond. */
@@ -223,7 +244,9 @@ static int emit(const sequence *s, smf_event **events)
         if (e->status < 0xf0) {
             out->data = out->inline_data;
             out->inline_data[0] = e->status;
-            memcpy(out->inline_data + 1, e->payload, e->len);
+            out->inline_data[1] = e->payload[0];
+            if (e->len == 2)
+                out->inline_data[2] = e->payload[1];
         } else {
             out->data = tail;
             if (e->status == 0xf0)
