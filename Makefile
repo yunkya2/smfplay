@@ -10,16 +10,20 @@ TARGET  = SMFPLAY.X
 
 all: $(TARGET)
 
-$(TARGET): main.c smf.c ym3802.c smf.h ym3802.h
-	$(CC) $(CFLAGS) -o $@ main.c smf.c ym3802.c
+$(TARGET): main.c smf.c ym3802.c panel.c smf.h ym3802.h panel.h
+	$(CC) $(CFLAGS) -o $@ main.c smf.c ym3802.c panel.c
 
-test: test_smf
+test: test_smf test_panel
 	./test_smf $(if $(TEST_MID),"$(TEST_MID)")
+	./test_panel
+
+test_panel: test_panel.c panel.c panel.h
+	$(HOSTCC) -std=c99 -Wall -Wextra -O2 -o $@ test_panel.c
 
 test_smf: test_smf.c smf.c smf.h
 	$(HOSTCC) -std=c99 -Wall -Wextra -O2 -o $@ test_smf.c smf.c
 
 clean:
-	rm -f $(TARGET) $(TARGET).elf test_smf
+	rm -f $(TARGET) $(TARGET).elf test_smf test_panel
 
 .PHONY: all test clean

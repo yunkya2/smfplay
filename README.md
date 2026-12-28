@@ -16,12 +16,30 @@ SMFPLAY [options] file.mid
   -m          再生前に GM Reset を送信
   -l          ループ再生
   -n          ボードを初期化しない (RCD 等の常駐ドライバが初期化済みの場合)
-  -d          デバッグ表示
+  -q          演奏パネルを省略し、従来の簡易表示で再生
+  -d          デバッグ表示（パネルを無効化）
   -t          Timer-D を使わない (10ms タイミング)
 ```
 
 再生中は ESC または Q で停止します。停止・終了時には全チャンネルへ
 All Sound Off / All Notes Off / Reset All Controllers を送信します。
+
+## 演奏パネル（既定で表示）
+
+`SMFPLAY -g song.mid` で GS Reset 後にパネル付きで再生します。
+`SMFPLAY -q -g song.mid` で同じ曲を簡易表示で再生できます。
+
+- 画面を消去し、ファイル名、曲名（最初のトラック名）、経過時間と
+  総時間（分・秒）、チャンネル 1〜16 を表示します。文字列は Shift_JIS
+  を想定し、最大63バイト、制御文字は `?` に置換します。文字コード変換は行いません。
+- Pgm は 0〜127。音色名は GM 基準の略称で、ch10 は Drums 固定です。
+  MSB/LSB は CC0/32、Vol・Pan・Exp は CC7/10/11 の送信値です。
+  初期値は順に 0/0、100、64、127。音源からの読み出しは行いません。
+- Note と Vel は押鍵中の最新の音名（60 = C4）とベロシティです。
+  Note Off と速度 0 の Note On で前の押鍵に戻り、CC120/123 で
+  対象チャンネルの押鍵を消去します。ペダルによる残響は含みません。
+  GS/GM Reset で全行を初期化します。リセットなしのループでは設定を引き継ぎます。
+- 短い音は表示されない場合があり、イベントが密な区間では表示が遅れることがあります。
 
 ## 仕様
 
@@ -52,6 +70,6 @@ elf2x68k の libdos / libiocs (`<x68k/dos.h>` / `<x68k/iocs.h>`) で
 ```
 source ../env.sh
 make            # SMFPLAY.X
-make test       # 合成テストと、既定パスにあれば XMAS88.MID の解析
+make test       # パネル・パーサの合成テストと、既定パスにあれば XMAS88.MID の解析
 make test TEST_MID=sample.mid  # 任意のファイルを追加で解析
 ```

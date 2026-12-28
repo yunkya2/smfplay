@@ -18,6 +18,7 @@
 #include <x68k/iocs.h>
 
 #include "smf.h"
+#include "panel.h"
 #include "ym3802.h"
 
 /* ---- 1 kHz tick from Timer-D interrupt --------------------------- */
@@ -130,6 +131,7 @@ static void usage(void)
            "  -l          loop playback\n"
            "  -n          do not initialise the board (already set up\n"
            "              by a resident driver such as RCD)\n"
+           "  -q          simple output without playback panel\n"
            "  -d          debug stage prints\n"
            "  -t          do not use Timer-D (10 ms timing)\n"
            "ESC or Q stops playback.");
@@ -149,7 +151,8 @@ static int real_main(int argc, char **argv)
 {
     const char *path = NULL;
     int port = 1, send_gs = 0, send_gm = 0, loop = 0, no_init = 0;
-    int debug = 0, no_timerd = 0;
+    int debug = 0, no_timerd = 0, panel = 1;
+    unsigned long elapsed = 0, end_ms;
     int i, stopped = 0;
     unsigned char *buf;
     unsigned long size;
@@ -167,7 +170,8 @@ static int real_main(int argc, char **argv)
             case 'm': send_gm = 1; break;
             case 'l': loop = 1; break;
             case 'n': no_init = 1; break;
-            case 'd': debug = 1; break;
+            case 'd': debug = 1; panel = 0; break;
+            case 'q': panel = 0; break;
             case 't': no_timerd = 1; break;
             default: usage(); return 1;
             }
@@ -191,12 +195,15 @@ static int real_main(int argc, char **argv)
         printf("SMFPLAY: %s: not a playable SMF (error %d)\n", path, rc);
         return 1;
     }
-    printf("%s: format %d, %d track(s), %lu events, %lu.%01lu sec\n",
-           path, info.format, info.ntracks, (unsigned long)count,
-           (unsigned long)((info.duration_us + 50000UL) / 1000000UL),
-           (unsigned long)(((info.duration_us + 50000UL) / 100000UL) % 10UL));
-    if (info.title[0])
-        printf("title: %s\n", info.title);
+    end_ms = (unsigned long)(info.duration_us / 1000UL);
+    if (!panel) {
+        printf("%s: format %d, %d track(s), %lu events, %lu.%01lu sec\n",
+               path, info.format, info.ntracks, (unsigned long)count,
+               (unsigned long)((info.duration_us + 50000UL) / 1000000UL),
+               (unsigned long)(((info.duration_us + 50000UL) / 100000UL) % 10UL));
+        if (info.title[0])
+            printf("title: %s\n", info.title);
+    }
 
     /* Start the 1 kHz tick if Timer-D is free. */
     ms_counter = 0;
@@ -230,6 +237,8 @@ static int real_main(int argc, char **argv)
     }
     if (debug) printf("debug: init done, playing\n");
 
+    if (panel)
+        panel_open(path, info.title, end_ms);
     do {
         unsigned long start_ms;
         size_t idx;
@@ -243,11 +252,14 @@ static int real_main(int argc, char **argv)
             wait_ms(100);       /* module needs time after reset */
         }
 
+        if (panel)
+            panel_restart(send_gs || send_gm);
         start_ms = now_ms();
-        for (idx = 0; idx < count && !stopped; idx++) {
-            unsigned long target_ms =
+        for (idx = 0; idx <= count && !stopped; idx++) {
+            /* Include the trailing silence through End of Track. */
+            unsigned long target_ms = idx == count ? end_ms :
                 (unsigned long)(events[idx].time_us / 1000UL);
-            while (now_ms() - start_ms < target_ms) {
+            while ((elapsed = now_ms() - start_ms) < target_ms) {
                 if (_iocs_b_keysns()) {
                     int key = _iocs_b_keyinp() & 0xFF;
                     if (key == 0x1B || key == 'q' || key == 'Q') {
@@ -255,35 +267,21 @@ static int real_main(int argc, char **argv)
                         break;
                     }
                 }
+                if (panel && target_ms - elapsed > (timerd_active ? 5UL : 10UL))
+                    panel_update(elapsed);
             }
-            if (stopped)
+            if (stopped || idx == count)
                 break;
             if (debug && (idx < 20 || idx % 100 == 0))
                 printf("debug: event %lu t %lu len %lu\n",
                        (unsigned long)idx,
                        (unsigned long)(events[idx].time_us / 1000UL),
                        (unsigned long)events[idx].len);
-            {
-
-                rc = ym3802_send_buf(port, events[idx].data,
-                                     events[idx].len);
-            }
-            if (rc != 0) {
-                printf("SMFPLAY: MIDI transmit error %d\n", rc);
+            rc = ym3802_send_buf(port, events[idx].data, events[idx].len);
+            if (rc != 0)
                 stopped = 1;
-            }
-        }
-        if (!stopped) {
-            /* Let the last notes ring out to the file duration. */
-            unsigned long end_ms =
-                (unsigned long)(info.duration_us / 1000UL);
-            while (now_ms() - start_ms < end_ms && !stopped) {
-                if (_iocs_b_keysns()) {
-                    int key = _iocs_b_keyinp() & 0xFF;
-                    if (key == 0x1B || key == 'q' || key == 'Q')
-                        stopped = 1;
-                }
-            }
+            else if (panel)
+                panel_event(events[idx].data, events[idx].len);
         }
     } while (loop && !stopped);
 
@@ -291,6 +289,10 @@ static int real_main(int argc, char **argv)
 
     if (timerd_active)
         timerd_set(NULL, 0, 0);
+    if (panel)
+        panel_finish(stopped ? elapsed : end_ms);
+    if (rc != 0)
+        printf("SMFPLAY: MIDI transmit error %d\n", rc);
     smf_free(events);
     printf(stopped ? "stopped.\n" : "done.\n");
     return 0;
