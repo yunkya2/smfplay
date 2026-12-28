@@ -1,0 +1,297 @@
+/*
+ * SMFPLAY.X - Standard MIDI File player for the X68000 MIDI board
+ * (CZ-6BM1 / PilederX / X68000 Z MIDI board emulation).
+ *
+ * Plays SMF format 0/1 directly to the MIDI OUT port; no conversion
+ * to RCP and no resident driver (RCD etc.) required.
+ *
+ * Timing: MFP Timer-D interrupt at 1 kHz via IOCS _TIMERDST when
+ * available; falls back to IOCS _ONTIME (10 ms) when Timer-D is in
+ * use (e.g. CONFIG.SYS PROCESS=).
+ *
+ * Keys during playback: ESC or Q stops.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <x68k/dos.h>
+#include <x68k/iocs.h>
+
+#include "smf.h"
+#include "ym3802.h"
+
+/* ---- 1 kHz tick from Timer-D interrupt --------------------------- */
+
+volatile unsigned long ms_counter;
+
+/* Interrupt handler: must preserve all registers and return with RTE.
+ * addq to memory touches no registers. */
+asm(".text\n"
+    ".globl timerd_handler\n"
+    "timerd_handler:\n"
+    "       addq.l  #1,ms_counter\n"
+    "       rte\n");
+extern void timerd_handler(void);
+
+static int timerd_active;
+
+/* IOCS _TIMERDST via libiocs: handler (NULL to disable), unit, count.
+ * Unit 4 = 12.5 us, count 80 -> 1.000 ms.  Returns 0 on success. */
+static int timerd_set(void *handler, int unit, int count)
+{
+    return _iocs_timerdst(handler, unit, count);
+}
+
+/* IOCS _ONTIME via libiocs: .sec is centiseconds since boot
+ * (despite the name), .day is days.  _ONTIME may return with
+ * interrupts masked, so re-enable them (we run in supervisor mode). */
+static unsigned long ontime_10ms(void)
+{
+    struct iocs_time t = _iocs_ontime();
+    __asm__ __volatile__("andi.w #0xF8FF,%%sr" ::: "cc", "memory");
+    return (unsigned long)t.sec;
+}
+
+static unsigned long now_ms(void)
+{
+    if (timerd_active)
+        return ms_counter;
+    return ontime_10ms() * 10UL;
+}
+
+static void wait_ms(unsigned long ms)
+{
+    unsigned long start = now_ms();
+    while (now_ms() - start < ms)
+        ;
+}
+
+/* ---- helpers ------------------------------------------------------ */
+
+static unsigned char *load_file(const char *path, unsigned long *out_size)
+{
+    FILE *fp = fopen(path, "rb");
+    long size;
+    unsigned char *buf;
+
+    if (!fp)
+        return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0 || (size = ftell(fp)) <= 0 ||
+        fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    buf = (unsigned char *)malloc(size);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    if (fread(buf, 1, size, fp) != (size_t)size) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    *out_size = (unsigned long)size;
+    return buf;
+}
+
+static void all_notes_off(int port)
+{
+    int ch;
+    unsigned char msg[3];
+    for (ch = 0; ch < 16; ch++) {
+        msg[0] = (unsigned char)(0xB0 | ch);
+        msg[1] = 123;                   /* All Notes Off */
+        msg[2] = 0;
+        ym3802_send_buf(port, msg, 3);
+        msg[1] = 120;                   /* All Sound Off */
+        ym3802_send_buf(port, msg, 3);
+        msg[1] = 121;                   /* Reset All Controllers */
+        ym3802_send_buf(port, msg, 3);
+    }
+    ym3802_flush(port);
+}
+
+static const unsigned char gs_reset[] = {
+    0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x00, 0x7F, 0x00, 0x41, 0xF7
+};
+static const unsigned char gm_reset[] = {
+    0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7
+};
+
+static void usage(void)
+{
+    puts("SMFPLAY.X - Standard MIDI File player for X68000 MIDI board\n"
+           "usage: SMFPLAY [options] file.mid\n"
+           "  -p1 / -p2   MIDI board 1 ($EAFA00, default) / 2 ($EAFA10)\n"
+           "  -g          send GS Reset before playing\n"
+           "  -m          send GM Reset before playing\n"
+           "  -l          loop playback\n"
+           "  -n          do not initialise the board (already set up\n"
+           "              by a resident driver such as RCD)\n"
+           "  -d          debug stage prints\n"
+           "  -t          do not use Timer-D (10 ms timing)\n"
+           "ESC or Q stops playback.");
+}
+
+/* DOS _SUPER (_dos_super) cannot be nested, so enter supervisor mode once here
+ * and run the whole program in it. */
+static int real_main(int argc, char **argv);
+int main(int argc, char **argv)
+{
+    int ssp = _dos_super(0);
+    int rc = real_main(argc, argv);
+    _dos_super(ssp);
+    return rc;
+}
+static int real_main(int argc, char **argv)
+{
+    const char *path = NULL;
+    int port = 1, send_gs = 0, send_gm = 0, loop = 0, no_init = 0;
+    int debug = 0, no_timerd = 0;
+    int i, stopped = 0;
+    unsigned char *buf;
+    unsigned long size;
+    smf_event *events = NULL;
+    size_t count = 0;
+    smf_info info;
+    int rc;
+
+    setbuf(stdout, NULL);
+    for (i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' || argv[i][0] == '/') {
+            switch (argv[i][1]) {
+            case 'p': port = (argv[i][2] == '2') ? 2 : 1; break;
+            case 'g': send_gs = 1; break;
+            case 'm': send_gm = 1; break;
+            case 'l': loop = 1; break;
+            case 'n': no_init = 1; break;
+            case 'd': debug = 1; break;
+            case 't': no_timerd = 1; break;
+            default: usage(); return 1;
+            }
+        } else {
+            path = argv[i];
+        }
+    }
+    if (!path) {
+        usage();
+        return 1;
+    }
+
+    buf = load_file(path, &size);
+    if (!buf) {
+        printf("SMFPLAY: cannot read %s\n", path);
+        return 1;
+    }
+    rc = smf_parse(buf, size, &events, &count, &info);
+    free(buf);
+    if (rc != 0) {
+        printf("SMFPLAY: %s: not a playable SMF (error %d)\n", path, rc);
+        return 1;
+    }
+    printf("%s: format %d, %d track(s), %lu events, %lu.%01lu sec\n",
+           path, info.format, info.ntracks, (unsigned long)count,
+           (unsigned long)((info.duration_us + 50000UL) / 1000000UL),
+           (unsigned long)(((info.duration_us + 50000UL) / 100000UL) % 10UL));
+    if (info.title[0])
+        printf("title: %s\n", info.title);
+
+    /* Start the 1 kHz tick if Timer-D is free. */
+    ms_counter = 0;
+    timerd_active = !no_timerd && (timerd_set((void *)timerd_handler, 4, 80) == 0);
+    if (debug) printf("debug: timerd_active=%d\n", timerd_active);
+    if (!timerd_active)
+        printf("(Timer-D in use; using 10 ms timing)\n");
+
+    {
+        int probe_rc, init_step = 0;
+        probe_rc = ym3802_probe(port);
+        if (probe_rc == 0 && !no_init)
+            init_step = ym3802_init(port);
+        if (probe_rc != 0) {
+            if (timerd_active)
+                timerd_set(NULL, 0, 0);
+            printf("SMFPLAY: no MIDI board at $EAFA%02X\n",
+                   (port - 1) * 0x10);
+            smf_free(events);
+            return 1;
+        }
+        if (debug) printf("debug: probe ok\n");
+        if (init_step != 0) {
+            if (timerd_active)
+                timerd_set(NULL, 0, 0);
+            printf("SMFPLAY: MIDI board init failed at step %d\n",
+                   init_step);
+            smf_free(events);
+            return 1;
+        }
+    }
+    if (debug) printf("debug: init done, playing\n");
+
+    do {
+        unsigned long start_ms;
+        size_t idx;
+
+        if (send_gs || send_gm) {
+            if (send_gs)
+                ym3802_send_buf(port, gs_reset, sizeof(gs_reset));
+            if (send_gm)
+                ym3802_send_buf(port, gm_reset, sizeof(gm_reset));
+            ym3802_flush(port);
+            wait_ms(100);       /* module needs time after reset */
+        }
+
+        start_ms = now_ms();
+        for (idx = 0; idx < count && !stopped; idx++) {
+            unsigned long target_ms =
+                (unsigned long)(events[idx].time_us / 1000UL);
+            while (now_ms() - start_ms < target_ms) {
+                if (_iocs_b_keysns()) {
+                    int key = _iocs_b_keyinp() & 0xFF;
+                    if (key == 0x1B || key == 'q' || key == 'Q') {
+                        stopped = 1;
+                        break;
+                    }
+                }
+            }
+            if (stopped)
+                break;
+            if (debug && (idx < 20 || idx % 100 == 0))
+                printf("debug: event %lu t %lu len %lu\n",
+                       (unsigned long)idx,
+                       (unsigned long)(events[idx].time_us / 1000UL),
+                       (unsigned long)events[idx].len);
+            {
+
+                rc = ym3802_send_buf(port, events[idx].data,
+                                     events[idx].len);
+            }
+            if (rc != 0) {
+                printf("SMFPLAY: MIDI transmit error %d\n", rc);
+                stopped = 1;
+            }
+        }
+        if (!stopped) {
+            /* Let the last notes ring out to the file duration. */
+            unsigned long end_ms =
+                (unsigned long)(info.duration_us / 1000UL);
+            while (now_ms() - start_ms < end_ms && !stopped) {
+                if (_iocs_b_keysns()) {
+                    int key = _iocs_b_keyinp() & 0xFF;
+                    if (key == 0x1B || key == 'q' || key == 'Q')
+                        stopped = 1;
+                }
+            }
+        }
+    } while (loop && !stopped);
+
+    all_notes_off(port);
+
+    if (timerd_active)
+        timerd_set(NULL, 0, 0);
+    smf_free(events);
+    printf(stopped ? "stopped.\n" : "done.\n");
+    return 0;
+}
