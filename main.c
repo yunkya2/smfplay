@@ -71,29 +71,22 @@ static void wait_ms(unsigned long ms)
 
 static unsigned char *load_file(const char *path, unsigned long *out_size)
 {
-    FILE *fp = fopen(path, "rb");
+    int fd = _dos_open(path, 0);
     long size;
-    unsigned char *buf;
-
-    if (!fp)
+    unsigned char *buf = NULL;
+    if (fd < 0)
         return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0 || (size = ftell(fp)) <= 0 ||
-        fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return NULL;
+    size = _dos_seek(fd, 0, SEEK_END);
+    if (size > 0 && _dos_seek(fd, 0, SEEK_SET) == 0) {
+        buf = malloc(size);
+        if (buf && _dos_read(fd, (char *)buf, size) != size) {
+            free(buf);
+            buf = NULL;
+        }
     }
-    buf = (unsigned char *)malloc(size);
-    if (!buf) {
-        fclose(fp);
-        return NULL;
-    }
-    if (fread(buf, 1, size, fp) != (size_t)size) {
-        free(buf);
-        fclose(fp);
-        return NULL;
-    }
-    fclose(fp);
-    *out_size = (unsigned long)size;
+    _dos_close(fd);
+    if (buf)
+        *out_size = (unsigned long)size;
     return buf;
 }
 
@@ -132,13 +125,20 @@ static void usage(void)
            "  -n          do not initialise the board (already set up\n"
            "              by a resident driver such as RCD)\n"
            "  -q          simple output without playback panel\n"
-           "  -d          debug stage prints\n"
+           "  -d          debug output and startup times\n"
+           "  -P          with -d, profile playback without event logs\n"
            "  -t          do not use Timer-D (10 ms timing)\n"
            "ESC or Q stops playback.");
 }
 
 /* DOS _SUPER (_dos_super) cannot be nested, so enter supervisor mode once here
  * and run the whole program in it. */
+/* Use one clock across Timer-D installation. Handle midnight. */
+static unsigned long stage_ms(unsigned long from, unsigned long to)
+{
+    return (to >= from ? to - from : 8640000UL - from + to) * 10UL;
+}
+
 static int real_main(int argc, char **argv);
 int main(int argc, char **argv)
 {
@@ -156,11 +156,14 @@ static int real_main(int argc, char **argv)
     int i, stopped = 0;
     unsigned char *buf;
     unsigned long size;
+    smf_map map = {0};
     smf_event *events = NULL;
     size_t count = 0;
     smf_info info;
     int rc;
 
+    int profile = 0, measured = 0;
+    unsigned long stamp[9] = {0};
     setbuf(stdout, NULL);
     for (i = 1; i < argc; i++) {
         if (argv[i][0] == '-' || argv[i][0] == '/') {
@@ -170,7 +173,8 @@ static int real_main(int argc, char **argv)
             case 'm': send_gm = 1; break;
             case 'l': loop = 1; break;
             case 'n': no_init = 1; break;
-            case 'd': debug = 1; panel = 0; break;
+            case 'd': debug = 1; break;
+            case 'P': profile = 1; break;
             case 'q': panel = 0; break;
             case 't': no_timerd = 1; break;
             default: usage(); return 1;
@@ -184,18 +188,23 @@ static int real_main(int argc, char **argv)
         return 1;
     }
 
+    if (debug && !profile)
+        panel = 0;
+    if (debug) stamp[0] = ontime_10ms();
     buf = load_file(path, &size);
+    if (debug) stamp[1] = ontime_10ms();
     if (!buf) {
         printf("SMFPLAY: cannot read %s\n", path);
         return 1;
     }
-    rc = smf_parse(buf, size, &events, &count, &info);
+    rc = smf_parse_map(buf, size, &events, &count, &info, panel ? &map : NULL);
     free(buf);
     if (rc != 0) {
         printf("SMFPLAY: %s: not a playable SMF (error %d)\n", path, rc);
         return 1;
     }
     end_ms = (unsigned long)(info.duration_us / 1000UL);
+    if (debug) stamp[2] = ontime_10ms();
     if (!panel) {
         printf("%s: format %d, %d track(s), %lu events, %lu.%01lu sec\n",
                path, info.format, info.ntracks, (unsigned long)count,
@@ -205,13 +214,16 @@ static int real_main(int argc, char **argv)
             printf("title: %s\n", info.title);
     }
 
+    if (debug) stamp[3] = ontime_10ms();
     /* Start the 1 kHz tick if Timer-D is free. */
     ms_counter = 0;
     timerd_active = !no_timerd && (timerd_set((void *)timerd_handler, 4, 80) == 0);
-    if (debug) printf("debug: timerd_active=%d\n", timerd_active);
+    if (debug) stamp[4] = ontime_10ms();
+    if (debug && !profile) printf("debug: timerd_active=%d\n", timerd_active);
     if (!timerd_active)
         printf("(Timer-D in use; using 10 ms timing)\n");
 
+    if (debug) stamp[5] = ontime_10ms();
     {
         int probe_rc, init_step = 0;
         probe_rc = ym3802_probe(port);
@@ -222,23 +234,26 @@ static int real_main(int argc, char **argv)
                 timerd_set(NULL, 0, 0);
             printf("SMFPLAY: no MIDI board at $EAFA%02X\n",
                    (port - 1) * 0x10);
+            free(map.items);
             smf_free(events);
             return 1;
         }
-        if (debug) printf("debug: probe ok\n");
         if (init_step != 0) {
             if (timerd_active)
                 timerd_set(NULL, 0, 0);
             printf("SMFPLAY: MIDI board init failed at step %d\n",
                    init_step);
+            free(map.items);
             smf_free(events);
             return 1;
         }
     }
-    if (debug) printf("debug: init done, playing\n");
+    if (debug) stamp[6] = ontime_10ms();
 
     if (panel)
-        panel_open(path, info.title, end_ms);
+        panel_open(path, info.title, end_ms, size, info.ntracks, &map);
+    if (debug) stamp[7] = ontime_10ms();
+
     do {
         unsigned long start_ms;
         size_t idx;
@@ -254,6 +269,10 @@ static int real_main(int argc, char **argv)
 
         if (panel)
             panel_restart(send_gs || send_gm);
+        if (debug && !measured) {
+            stamp[8] = ontime_10ms();
+            measured = 1;
+        }
         start_ms = now_ms();
         for (idx = 0; idx <= count && !stopped; idx++) {
             /* Include the trailing silence through End of Track. */
@@ -272,7 +291,7 @@ static int real_main(int argc, char **argv)
             }
             if (stopped || idx == count)
                 break;
-            if (debug && (idx < 20 || idx % 100 == 0))
+            if (debug && !profile && (idx < 20 || idx % 100 == 0))
                 printf("debug: event %lu t %lu len %lu\n",
                        (unsigned long)idx,
                        (unsigned long)(events[idx].time_us / 1000UL),
@@ -291,8 +310,18 @@ static int real_main(int argc, char **argv)
         timerd_set(NULL, 0, 0);
     if (panel)
         panel_finish(stopped ? elapsed : end_ms);
+    if (debug) {
+        static const char *const stages[] = {
+            "load", "parse", "info", "timer", "timer_log", "init", "panel_open", "reset"
+        };
+        printf("startup ms (Timer-D=%d):", timerd_active);
+        for (i = 0; i < 8; ++i)
+            printf(" %s=%lu", stages[i], stage_ms(stamp[i], stamp[i+1]));
+        printf(" total=%lu\n", stage_ms(stamp[0], stamp[8]));
+    }
     if (rc != 0)
         printf("SMFPLAY: MIDI transmit error %d\n", rc);
+    free(map.items);
     smf_free(events);
     printf(stopped ? "stopped.\n" : "done.\n");
     return 0;

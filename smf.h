@@ -37,6 +37,26 @@ enum smf_error {
  * On parse failure events/count are cleared. */
 int smf_parse(const uint8_t *buf, size_t size, smf_event **events,
               size_t *count, smf_info *info);
+typedef struct {
+    uint32_t ms, bpm;
+    uint8_t beats, power; /* denominator = 2^power */
+} smf_change;
+
+typedef struct {
+    smf_change *items;
+    size_t count;
+} smf_map;
+
+/* Optional display timeline. Caller frees map->items on success. */
+int smf_parse_map(const uint8_t *buf, size_t size, smf_event **events,
+                  size_t *count, smf_info *info, smf_map *map);
 void smf_free(smf_event *events);
+
+/* Merged PPQ stream, including meta events (status FF). Data excludes
+ * status, meta type and length. Nonzero callback result aborts parsing. */
+typedef int (*smf_visitor)(void *, uint32_t tick, unsigned status,
+                           unsigned meta, const uint8_t *data, uint32_t len);
+int smf_visit(const uint8_t *buf, size_t size, smf_info *info,
+              smf_visitor visit, void *context);
 
 #endif
