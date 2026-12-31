@@ -144,3 +144,7 @@ make            # SMFPLAY.X と ITOR.X
 make test       # パネル・パーサ・変換の合成テストと、既定パスにあれば XMAS88.MID の解析
 make test TEST_MID=sample.mid  # 任意のファイルを追加で解析
 ```
+
+## ライセンス
+
+[MIT ライセンス](LICENSE)

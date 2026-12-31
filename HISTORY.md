@@ -174,7 +174,7 @@ PATH の名前は大文字・小文字を区別せず、区切りは `;` また�
 失敗時は `_EXEC=` が DOS エラー、`exit=` が子の終了コードを示す。
 メモリ縮小にも失敗した場合は `_SETBLOCK=` を併記する。
 
-research/MMDSP/src/RCDCTRL.s に倣ってメモリブロックを辿り、
+[MMDSP](https://github.com/gaolay/MMDSP) の RCDCTRL.s に倣ってメモリブロックを辿り、
 +0x100 の「RCD 」、+0x104 のバージョン（2.92〜3.x を対象）、
 +0x108 の 0x12345678 を確認。rcddef293.mac と rcddef300.mac の共通部分を使用。
 
@@ -199,7 +199,7 @@ research/MMDSP/src/RCDCTRL.s に倣ってメモリブロックを辿り、
 ### 形式と根拠
 
 [フォーマット解説](https://www.sfpgmr.net/blog/entry/rcpファイルフォーマット.html)
-と research/rcp/rcp.c の読取仕様を照合。以下のオフセットとイベント番号は16進。
+と TiMidity++ の rcp.c の読取仕様を照合。以下のオフセットとイベント番号は16進。
 GPL リーダのコードは使用していません。
 
 * 0000 に32バイトの識別欄（RCM-PC98V2.0(C)COME ON MUSIC、残りゼロ）、
@@ -210,7 +210,7 @@ GPL リーダのコードは使用していません。
   0206 のリズム定義は未使用。0406 から説明24＋データ24バイトが8組
   （データ先頭 041E、未使用時 F7 埋め）。
 * 01E6 は RCP で18、R36 で36トラック。両者とも同じヘッダと4バイト命令。
-  research/MMDSP/src/rcddef300.mac では TRK_NUM=36、fmt は MCP=0、
+  MMDSP の rcddef300.mac では TRK_NUM=36、fmt は MCP=0、
   RCP=1、R36=2。これはワーク定義であり、RCD の受理条件、対応 PPQ、
   最大サイズ、拡張子判定は未確定。今回は単一ポートのため18本のみ出力。
 * 0586 から各トラックを連結。+0 はヘッダ込みの16ビット little endian 長、
@@ -272,7 +272,7 @@ run68 での ITOR.X とホスト出力は一致。
 
 ### MMDSP からの選曲とエラーの切り分け
 
-通常選曲では research/MMDSP/src/FILES.s の STORE_FNAME が
+通常選曲では MMDSP の FILES.s の STORE_FNAME が
 _FILES / _NFILES の +30 から拡張子付きの名前をコピーし、
 _SELECTOR.s の PLAY_MUSIC が FILE_NAME を a1 に渡す。
 RCDCTRL.s と RCDCTRL3.s は MID/STD/MFF/SMF を ItoR に振り分け、
