@@ -19,7 +19,7 @@ typedef struct {
     uint8_t header[HEADER];
     unsigned ppq, bpm, num, den, warnings, bar;
     uint32_t previous, fraction;
-    uint32_t end, longest;
+    uint32_t end;
 } Song;
 
 static int append(Track *t, unsigned code, unsigned a, unsigned b)
@@ -76,20 +76,58 @@ static int emit(Song *s, Track *t, uint32_t at, unsigned code,
     return append(t, code, a, b);
 }
 
-static void release(Song *s, Track *t, unsigned key, uint32_t at)
+static int release(Song *s, Track *t, unsigned key, uint32_t at)
 {
     unsigned pos = t->note ? t->note[key].offset : 0;
     if (!pos) {
         s->warnings++;
-        return;
+        return 0;
     }
-    uint32_t gate = at - t->note[key].start;
-    if (gate > s->longest)
-        s->longest = gate;
-    if (!gate || gate > 255)
-        s->warnings++;
-    t->bytes[pos+2] = !gate ? 1 : gate > 255 ? 255 : gate;
+    uint32_t start = t->note[key].start;
     t->note[key].offset = 0;
+    if (at == start)
+        s->warnings++;
+    while (at - start > 255) {
+        unsigned span = s->bar ? s->bar - start % s->bar : 240;
+        if (span > 240)
+            span = 240;
+        t->bytes[pos+2] = span + 1; /* overlap the retrigger by one step */
+        unsigned velocity = t->bytes[pos+3];
+        start += span;
+        if (start >= t->time) {
+            int rc = emit(s,t,start,key,1,velocity);
+            if (rc) return rc;
+            pos = t->last;
+            continue;
+        }
+
+        /* Other events already span this interval. Split the step that
+           contains the retrigger, keeping SysEx payloads with their owner. */
+        while (span > t->bytes[pos+1]) {
+            span -= t->bytes[pos+1];
+            pos += 4;
+        }
+        unsigned rest = t->bytes[pos+1] - span;
+        t->bytes[pos+1] = span;
+        pos += 4;
+        while (pos < t->used && (t->bytes[pos] == 0xf7 || t->bytes[pos] == 0xfd))
+            pos += 4;
+        unsigned old = t->used;
+        int rc = append(t,key,1,velocity);
+        if (rc) return rc;
+        memmove(t->bytes+pos+4,t->bytes+pos,old-pos);
+        t->bytes[pos] = key;
+        t->bytes[pos+1] = rest;
+        t->bytes[pos+2] = 1;
+        t->bytes[pos+3] = velocity;
+        if (t->last >= pos)
+            t->last += 4;
+        for (unsigned k=0; k<128; k++)
+            if (t->note[k].offset >= pos)
+                t->note[k].offset += 4;
+    }
+    t->bytes[pos+2] = at == start ? 1 : at - start;
+    return 0;
 }
 
 static int convert_event(void *ctx, uint32_t tick, unsigned status,
@@ -159,16 +197,16 @@ static int convert_event(void *ctx, uint32_t tick, unsigned status,
     }
     unsigned a = p[0], b = len == 2 ? p[1] : 0;
     switch (status >> 4) {
-    case 8: release(s,t,a,at); return 0;
+    case 8: return release(s,t,a,at);
     case 9:
         if (b && !t->note) {
             t->note = calloc(128,sizeof(*t->note));
             if (!t->note) return SMF_ERR_MEMORY;
         }
         if (!b || t->note[a].offset) {
-            release(s,t,a,at);
-            if (!b)
-                return 0;
+            rc = release(s,t,a,at);
+            if (rc || !b)
+                return rc;
             s->warnings++;
         }
         rc = emit(s,t,at,a,1,b);
@@ -212,7 +250,8 @@ static int build(Song *s, const uint8_t *buf, size_t size, unsigned ppq)
         Track *t = &s->tr[i];
         for (unsigned k=0; t->note && k<128; k++)
             if (t->note[k].offset) {
-                release(s,t,k,s->end);
+                if ((rc = release(s,t,k,s->end)))
+                    return rc;
                 s->warnings++;
             }
         int active = t->used || !i;
@@ -808,15 +847,7 @@ int main(int argc, char **argv)
     static Song song;
     unsigned div = buf[12]*256u + buf[13];
     unsigned ppq = div && div < o.limit ? div : o.limit;
-    int rc;
-    for (;;) {
-        rc = build(&song,buf,size,ppq);
-        if (rc || song.longest <= 255 || ppq == 1)
-            break;
-        ppq = ppq*255/song.longest;
-        if (!ppq) ppq = 1;
-        clear_song(&song);
-    }
+    int rc = build(&song,buf,size,ppq);
     if (path) free(buf);
     if (rc) {
         STAGE("convert");

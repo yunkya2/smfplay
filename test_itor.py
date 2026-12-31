@@ -69,8 +69,8 @@ def midi(data, ppq):
     return sorted(notes), sorted(controls), sysex, tempos, meter
 
 
-def check(path, out):
-    subprocess.run(["./itor", path, out], check=True)
+def check(path, out, *options):
+    subprocess.run(["./itor", *options, path, out], check=True)
     r = out.read_bytes()
     assert r[:28] == b'RCM-PC98V2.0(C)COME ON MUSIC' and r[486] == 18
     ppq = r[448] + 256*r[487]
@@ -114,7 +114,16 @@ def check(path, out):
         else:
             raise AssertionError("missing FE")
     assert pos == len(r)
-    assert sorted(notes) == expected[0]
+    bar = ppq * 4 * expected[4][0] // expected[4][1]
+    segments = []
+    for ch, start, key, vel, gate in expected[0]:
+        while gate > 255:
+            span = min(240, bar - start % bar) if bar else 240
+            segments.append((ch, start, key, vel, span + 1))
+            start += span
+            gate -= span
+        segments.append((ch, start, key, vel, gate))
+    assert sorted(notes) == sorted(segments)
     assert sorted(controls) == expected[1]
     assert sysex == expected[2]
     assert len(tempos) == len(expected[3])
@@ -135,7 +144,7 @@ with TemporaryDirectory() as tmp:
               '9000 cf07 00 ff2f00']
     mid.write_bytes(b'MThd'+struct.pack('>IHHH', 6, 1, 2, 96) + b''.join(
         b'MTrk'+struct.pack('>I', len(x))+x for x in map(bytes.fromhex, tracks)))
-    assert 0 < check(mid, out) <= 25
+    assert check(mid, out) == 48
     for arg in sys.argv[1:]:
         check(Path(arg), out)
 
@@ -150,8 +159,14 @@ with TemporaryDirectory() as tmp:
     for args in [("-R", mid), ("-T47", mid), ("-T481", mid), ("-P", mid, out)]:
         result = invoke(*args, ok=False)
         assert result.returncode == 20 and b"Usage" in result.stderr
-    invoke("-T96", mid, out)
-    assert 0 < out.read_bytes()[448] <= 25
+    assert check(mid, out, "-T96") == 96
+
+    # Four bars with a second sustained note and SysEx across a split.
+    data = bytes.fromhex("00 904656 60 f003 7e01f7 8170 90475a "
+                         "8250 b00120 60 804600 8140 4700 00 ff2f00")
+    mid.write_bytes(b'MThd'+struct.pack('>IHHH', 6, 0, 1, 48) +
+                    b'MTrk'+struct.pack('>I', len(data))+data)
+    assert check(mid, out) == 48
 
     # Unmatched note-off triggers a warning without lowering the PPQ.
     events = bytes.fromhex("00 803c00 00 903c40 78 803c00 00 ff2f00")
