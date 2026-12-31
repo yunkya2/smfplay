@@ -522,117 +522,9 @@ static void report_code(const char *label, int code)
     _dos_write(2,d,digits+sizeof(digits)-d);
 }
 
-/* Keep arguments on the stack across panel's heap release. Human68k
-   command tails are at most 255 bytes, plus argv[0] and separators. */
-typedef struct {
-    char args[512];
-    char input[256];
-    long size;
-    Rcd *r;
-    int checked, detail;
-    const char *stage;
-} Diagnostic;
-
-static void log_path(char *path)
-{
-    size_t n = field_copy(path,_PSP->exe_path,sizeof(_PSP->exe_path));
-    strcpy(path+n,"ITOR.LOG");
-}
-
-#ifdef ITOR_TRACE
-static char *hex_bytes(char *p, const unsigned char *src, unsigned n)
-{
-    const char *hex = "0123456789ABCDEF";
-    while (n--) {
-        unsigned b = *src++;
-        *p++ = hex[b>>4];
-        *p++ = hex[b&15];
-    }
-    return p;
-}
-
-static void startup_line(int fd, const unsigned char *handles)
-{
-    char hex[49];
-    unsigned n = _cmdline->len;
-    number(fd,"stage=startup len=",n);
-    put_text(fd," hex=");
-    *hex_bytes(hex,(const unsigned char *)_cmdline->buffer,n>24 ? 24 : n) = 0;
-    put_text(fd,hex);
-    put_text(fd," handle=");
-    *hex_bytes(hex,handles,sizeof(_PSP->handle)) = 0;
-    put_text(fd,hex);
-    put_text(fd,"\r\n");
-}
-#endif
-
-/* Never truncate an existing log, even if OPEN failed for another reason. */
-static int append_log(const char *path, Diagnostic *d, int rc, long raw)
-{
-#ifdef ITOR_TRACE
-    unsigned char handles[sizeof(_PSP->handle)];
-    if (!d) memcpy(handles,_PSP->handle,sizeof(handles));
-#endif
-    int fd = _dos_open(path,1);
-    if (fd < 0) fd = _dos_newfile(path,0);
-    if (fd < 0) return 0;
-    write_failed = 1;
-    if (_dos_seek(fd,0,SEEK_END) >= 0) {
-        write_failed = 0;
-#ifdef ITOR_TRACE
-        if (!d) {
-            startup_line(fd,handles);
-            return _dos_close(fd) >= 0 && !write_failed;
-        }
-#endif
-        char dir[128] = {0};
-        char drive[] = "A:\\";
-        drive[0] += _dos_curdrv();
-        put_text(fd,"stage=");
-        put_text(fd,d->stage);
-        if (rc >= 0) number(fd," rc=",rc);
-        number(fd," detail=",d->detail);
-        number(fd," maxfree=",raw & 0xffffff);
-        put_text(fd," cwd=");
-        if (_dos_curdir(0,dir)>=0) {
-            put_text(fd,drive);
-            put_text(fd,dir);
-        } else put_text(fd,"?");
-        put_text(fd," input=");
-        put_text(fd,d->input);
-        number(fd," size=",d->size);
-        put_text(fd," find_rcd=");
-        put_text(fd,!d->checked ? "skipped" : d->r ? "found" : "missing");
-        if (d->r) {
-            number(fd," act=",d->r->act);
-            number(fd," cap=",d->r->bufcap);
-        }
-        put_text(fd," argv=");
-        put_text(fd,d->args);
-        put_text(fd,"\r\n");
-    }
-    return _dos_close(fd) >= 0 && !write_failed;
-}
-
-/* No stdio or heap allocation, even when malloc itself failed. */
-static int record_log(Diagnostic *d, int rc)
-{
-    long raw = 0;
-    if (d) {
-        raw = (long)_dos_malloc(0xffffff);
-        if (raw >= 0) _dos_mfree((void *)raw);
-    }
-    if (!append_log("ITOR.LOG",d,rc,raw) && *_PSP->exe_path) {
-        char path[sizeof(_PSP->exe_path)+sizeof("ITOR.LOG")];
-        log_path(path);
-        append_log(path,d,rc,raw);
-    }
-    return rc;
-}
-
 /* The default elf2x68k layout places the entire stack below _HSTA.
    The RCD buffer belongs to the resident driver, outside this block. */
-static void panel(char mode, int quiet, Diagnostic *d)
+static void panel(char mode, int quiet)
 {
     extern char *_HSTA;
     const char *p = panel_path();
@@ -670,11 +562,6 @@ static void panel(char mode, int quiet, Diagnostic *d)
         report_code(result < 0 ? "_EXEC=" : "exit=",result);
         if (shrink < 0) report_code("_SETBLOCK=",shrink);
     }
-    if (result) {
-        d->stage = "panel";
-        d->detail = result;
-        record_log(d,1);
-    }
     _dos_exit2(result != 0);
 }
 #else
@@ -685,29 +572,18 @@ typedef struct {
 static Rcd *find_rcd(void) { return NULL; }
 #endif
 
-#ifdef __m68k__
-#define STAGE(name) (diag.stage = (name))
-#define FAIL(code) record_log(&diag,(code))
-#else
-#define STAGE(name) ((void)0)
-#define FAIL(code) (code)
-#endif
-
-static int publish(Rcd *r, const Song *s, char mode, const char *name,
-                   const char **stage)
+static int publish(Rcd *r, const Song *s, char mode, const char *name)
 {
 #ifdef __m68k__
     unsigned size = HEADER;
     for (unsigned i=0; i<NTR; i++) size += s->tr[i].used;
     if (size > r->bufcap) {
-        *stage = "publish-capacity";
         put_text(2,"RCD buffer too small" CONSOLE_EOL);
         return IO_ERROR;
     }
     int start = mode=='B' || mode=='P';
     int prepare = start || mode=='K';
     if ((r->act && !r->end) || (prepare && !r->init) || (start && !r->begin)) {
-        *stage = "publish-routine";
         put_text(2,"Missing RCD playback routine" CONSOLE_EOL);
         return IO_ERROR;
     }
@@ -733,70 +609,39 @@ static int publish(Rcd *r, const Song *s, char mode, const char *name,
     if (start) r->begin();
     return 0;
 #else
-    (void)stage; (void)r; (void)s; (void)mode; (void)name;
+    (void)r; (void)s; (void)mode; (void)name;
     return IO_ERROR;
 #endif
 }
 
 int main(int argc, char **argv)
 {
-#ifdef __m68k__
-    Diagnostic diag = {.stage="options", .size=-1};
-    char *dst = diag.args;
-    for (int i=0; i<argc; i++) {
-        size_t n = strlen(argv[i]);
-        if (dst-diag.args+n+3 > sizeof(diag.args)) break;
-        *dst++ = '[';
-        memcpy(dst,argv[i],n);
-        dst += n;
-        *dst++ = ']';
-    }
-#ifdef ITOR_TRACE
-    /* Close the log before opening the input, even with one handle left. */
-    diag.stage = "main";
-    record_log(&diag,-1);
-    diag.stage = "options";
-#endif
-#endif
     Options o = {0};
     if (!options(&o,argc,argv)) {
         put_text(2,"Usage: itor [-N] [-T[48..480]] [-C|-B|-P|-K] input [output] | -R" CONSOLE_EOL);
-        return FAIL(USAGE);
+        return USAGE;
     }
-#ifdef __m68k__
-    if (o.input) strncpy(diag.input,o.input,sizeof(diag.input)-1);
-#endif
     Rcd *r = NULL;
     if (o.mode && o.mode!='C') {
-        STAGE("find_rcd");
         r = find_rcd();
-#ifdef __m68k__
-        diag.checked = 1;
-        diag.r = r;
-#endif
         if (!r) {
             put_text(2,"ITOR: RCD missing or incompatible" CONSOLE_EOL);
-            return FAIL(NO_RCD);
+            return NO_RCD;
         }
-        STAGE("rcd-buffer");
         if (!r->data || r->bufcap < 14) {
             put_text(2,"ITOR: invalid RCD buffer" CONSOLE_EOL);
-            return FAIL(IO_ERROR);
+            return IO_ERROR;
         }
     }
     char *path = NULL;
     uint8_t *buf;
     size_t size;
     if (o.mode=='R') {
-        STAGE("rcd-input");
         buf = r->data;
         size = r->totalcount ? r->totalcount : r->bufcap;
-#ifdef __m68k__
-        diag.size = size;
-#endif
         if (size < 14 || size > r->bufcap) {
             put_text(2,"Invalid RCD input size" CONSOLE_EOL);
-            return FAIL(IO_ERROR);
+            return IO_ERROR;
         }
     } else {
         path = malloc(strlen(o.input)+5);
@@ -804,18 +649,11 @@ int main(int argc, char **argv)
         long len = -1;
         buf = NULL;
         int memory = !path;
-        STAGE(!path ? "path-alloc" : f < 0 ? "open" : "size");
         if (f >= 0 && (len=seek_fd(f,0,SEEK_END)) >= 14 &&
             !seek_fd(f,0,SEEK_SET)) {
             buf = malloc(len);
             memory = !buf;
-            STAGE(memory ? "input-alloc" : "read");
         }
-#ifdef __m68k__
-        if (path && f < 0) diag.detail = f;
-        diag.size = len;
-        if (path) strncpy(diag.input,path,sizeof(diag.input)-1);
-#endif
         if (!buf || read_fd(f,(char *)buf,len) != len) {
             if (memory) put_text(2,"ITOR: no memory for SMF" CONSOLE_EOL);
             else {
@@ -826,18 +664,17 @@ int main(int argc, char **argv)
             if (f >= 0) close_fd(f);
             free(buf);
             free(path);
-            return FAIL(memory ? CONVERSION : IO_ERROR);
+            return memory ? CONVERSION : IO_ERROR;
         }
         close_fd(f);
         size = len;
         char *dot = strrchr(leaf(path),'.');
         if (!r && (o.output ? !strcasecmp(path,o.output) :
                    (dot && !strcasecmp(dot,".RCP")))) {
-            STAGE("same-file");
             put_text(2,"Input and output must differ" CONSOLE_EOL);
             free(path);
             free(buf);
-            return FAIL(IO_ERROR);
+            return IO_ERROR;
         }
         if (!o.output) {
             strcpy(dot ? dot : path+strlen(path),".RCP");
@@ -850,10 +687,6 @@ int main(int argc, char **argv)
     int rc = build(&song,buf,size,ppq);
     if (path) free(buf);
     if (rc) {
-        STAGE("convert");
-#ifdef __m68k__
-        diag.detail = rc;
-#endif
         put_text(2,rc == SMF_ERR_MEMORY ?
                 "ITOR: no conversion memory" : "ITOR: SMF conversion failed");
         number(2," (",rc);
@@ -872,11 +705,8 @@ int main(int argc, char **argv)
             put_text(1," BPM" CONSOLE_EOL);
         }
         if (r) {
-            const char *stage = "publish";
-            rc = publish(r,&song,o.mode,o.output,&stage);
-            STAGE(stage);
+            rc = publish(r,&song,o.mode,o.output);
         } else {
-            STAGE("save");
             rc = save(&song,o.output);
             if (rc) { put_text(2,"Cannot write RCP" CONSOLE_EOL); rc = IO_ERROR; }
         }
@@ -884,9 +714,9 @@ int main(int argc, char **argv)
     free(path);
     clear_song(&song);
 #ifdef __m68k__
-    if (!rc && (o.mode=='P' || o.mode=='K')) panel(o.mode,o.quiet,&diag);
+    if (!rc && (o.mode=='P' || o.mode=='K')) panel(o.mode,o.quiet);
 #endif
-    return rc ? FAIL(rc) : 0;
+    return rc;
 }
 
 #ifdef __m68k__
@@ -895,9 +725,6 @@ int main(int argc, char **argv)
    At most 128 nonempty tokens fit in a 255-byte tail. */
 void __attribute__((used,noreturn)) __crt1_startup(void)
 {
-#ifdef ITOR_TRACE
-    record_log(NULL,-1);
-#endif
     char exe[sizeof(_PSP->exe_path)+sizeof(_PSP->exe_name)+1];
     char tail[256], *argv[130];
     size_t n = field_copy(exe,_PSP->exe_path,sizeof(_PSP->exe_path));

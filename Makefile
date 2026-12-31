@@ -11,15 +11,7 @@ TARGET  = SMFPLAY.X
 
 all: $(TARGET) ITOR.X
 
-diagnostic: diagnostic/ITOR.X
-
-diagnostic/ITOR.X: CFLAGS += -DITOR_TRACE
-diagnostic/ITOR.X: | diagnostic-dir
-
-diagnostic-dir:
-	mkdir -p diagnostic
-
-ITOR.X diagnostic/ITOR.X: itor.c smf.c smf.h Makefile trace_entry.S
+ITOR.X: itor.c smf.c smf.h Makefile trace_entry.S
 	$(CC) $(CFLAGS) -Os -flto -Wl,--gc-sections,-e,trace_entry -o $@ itor.c smf.c $(filter %.S,$^)
 
 itor: itor.c smf.c smf.h
@@ -40,6 +32,6 @@ test_smf: test_smf.c smf.c smf.h
 	$(HOSTCC) -std=c99 -Wall -Wextra -O2 -o $@ test_smf.c smf.c
 
 clean:
-	rm -f $(TARGET) $(TARGET).elf ITOR.X ITOR.X.elf diagnostic/ITOR.X diagnostic/ITOR.X.elf itor test_smf test_panel
+	rm -f $(TARGET) $(TARGET).elf ITOR.X ITOR.X.elf itor test_smf test_panel
 
-.PHONY: all test clean diagnostic diagnostic-dir
+.PHONY: all test clean
